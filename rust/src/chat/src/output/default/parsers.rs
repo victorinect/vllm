@@ -35,8 +35,9 @@ pub struct ResolvedParsers {
 
 #[derive(Clone)]
 enum Parsers {
-    /// One parser handles both reasoning and tool calls.
-    Unified(String),
+    /// One parser handles both reasoning and tool calls, under the names the
+    /// tool and reasoning selections resolved to.
+    Unified { tool: String, reasoning: String },
     /// Separate, optional reasoning and tool-call parsers.
     Split {
         tool: ToolParsing,
@@ -109,17 +110,18 @@ impl ResolvedParsers {
             let tool_canonical = tool_name.map(|name| unified_factory.canonical_name(name));
             let reasoning_canonical =
                 reasoning_name.map(|name| unified_factory.canonical_name(name));
-            let unified = if tool_canonical == reasoning_canonical {
-                unified_factory
-                    .create(unified_name, &[], tokenizer.clone(), response_template)
-                    .map(|_| unified_name)
-            } else {
-                Err(Error::IncompatibleParserSelections {
+            let unified = match (tool_name, reasoning_name) {
+                (Some(tool), Some(reasoning)) if tool_canonical == reasoning_canonical => {
+                    unified_factory
+                        .create(unified_name, &[], tokenizer.clone(), response_template)
+                        .map(|_| (tool, reasoning))
+                }
+                _ => Err(Error::IncompatibleParserSelections {
                     tool: tool_name.unwrap_or("none").to_owned(),
                     reasoning: reasoning_name.unwrap_or("none").to_owned(),
-                })
+                }),
             };
-            let name = unified.map_err(|error| {
+            let (tool, reasoning) = unified.map_err(|error| {
                 if tool_auto && reasoning_auto {
                     Error::unusable_auto_parser(
                         error,
@@ -132,8 +134,11 @@ impl ResolvedParsers {
                     error
                 }
             })?;
-            info!(parser_name = name, "using unified parser");
-            Parsers::Unified(name.to_owned())
+            info!(parser_name = unified_name, "using unified parser");
+            Parsers::Unified {
+                tool: tool.to_owned(),
+                reasoning: reasoning.to_owned(),
+            }
         } else {
             let tool = match tool_name {
                 Some(name) => {
@@ -193,7 +198,7 @@ impl ResolvedParsers {
     /// Effective tool-call parser name, if tool calls are parsed.
     pub fn tool_call_parser_name(&self) -> Option<&str> {
         match &self.parsers {
-            Parsers::Unified(name) => Some(name),
+            Parsers::Unified { tool, .. } => Some(tool),
             Parsers::Split {
                 tool: ToolParsing::Parser(name),
                 ..
@@ -205,7 +210,7 @@ impl ResolvedParsers {
     /// Effective reasoning parser name, if reasoning is parsed.
     pub fn reasoning_parser_name(&self) -> Option<&str> {
         match &self.parsers {
-            Parsers::Unified(name) => Some(name),
+            Parsers::Unified { reasoning, .. } => Some(reasoning),
             Parsers::Split { reasoning, .. } => reasoning.as_deref(),
         }
     }
@@ -213,8 +218,8 @@ impl ResolvedParsers {
     /// Build the parser for one request, given its tools.
     pub(super) fn create(&self, request: &ChatRequest) -> Result<Box<dyn UnifiedParser>> {
         match &self.parsers {
-            Parsers::Unified(name) => UnifiedParserFactory::global().create(
-                name,
+            Parsers::Unified { tool, .. } => UnifiedParserFactory::global().create(
+                tool,
                 request.tools(),
                 self.tokenizer.clone(),
                 &self.response_template,

@@ -879,7 +879,7 @@ mod tests {
                             "musespark",
                         ),
                         Some(
-                            "musespark",
+                            "muse",
                         ),
                     ),
                 ),
