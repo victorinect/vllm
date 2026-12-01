@@ -6,6 +6,7 @@
 mod beam;
 mod combined;
 mod gemma4;
+mod gpt_oss;
 mod hf;
 mod hy;
 mod inkling;
@@ -15,6 +16,7 @@ mod muse;
 pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
 pub use gemma4::Gemma4UnifiedParser;
+pub use gpt_oss::GptOssUnifiedParser;
 pub use hf::{HfPosition, HfTemplateError, HfUnifiedParser, ResponseTemplate};
 pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
 pub use inkling::InklingUnifiedParser;
