@@ -31,7 +31,7 @@ pub(crate) struct FixtureRequestOptions {
 pub(crate) fn fixture_chat_request(path: &Path, options: FixtureRequestOptions) -> ChatRequest {
     let fixture = fs::read_to_string(path).unwrap();
     let fixture: FixtureFile = serde_json::from_str(&fixture).unwrap();
-    fixture.into_request().into_chat_request(options)
+    fixture.into_chat_request(options)
 }
 
 /// Fixture file format for chat-renderer tests.
@@ -61,6 +61,11 @@ pub(crate) struct FixtureRequest {
 }
 
 impl FixtureFile {
+    /// Convert the fixture into a [`ChatRequest`] using the provided options.
+    pub(crate) fn into_chat_request(self, options: FixtureRequestOptions) -> ChatRequest {
+        self.into_request().into_chat_request(options)
+    }
+
     fn into_request(self) -> FixtureRequest {
         match self {
             Self::WithRequest(request) => *request,
@@ -138,6 +143,8 @@ pub(crate) struct FixtureTool {
 struct FixtureToolFunction {
     name: String,
     description: Option<String>,
+    /// Omitted parameters are `null`, as the server lowers them.
+    #[serde(default)]
     parameters: Value,
     #[serde(default)]
     strict: Option<bool>,
