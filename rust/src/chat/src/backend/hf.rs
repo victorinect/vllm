@@ -19,11 +19,9 @@ use crate::backend::{
 };
 use crate::error::{Error, Result, bail_multimodal};
 use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
-use crate::output::{
-    DefaultChatOutputProcessor, HarmonyChatOutputProcessor, ResolvedParsers,
-    validate_harmony_parser_overrides,
-};
-use crate::parser::unified::{HfTemplateError, ResponseTemplate};
+use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
+use crate::parser::ParserSelection;
+use crate::parser::unified::{HfTemplateError, ResponseTemplate, names};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
     DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
@@ -38,14 +36,7 @@ pub struct HfChatBackend {
     chat_renderer: DynChatRenderer,
     multimodal_model_info: Option<MultimodalModelInfo>,
     /// How model output is parsed, resolved from the parser selections.
-    output_parsers: OutputParsers,
-}
-
-/// How [`HfChatBackend`] parses model output.
-enum OutputParsers {
-    /// `gpt_oss` uses native Harmony output parsing.
-    Harmony,
-    Default(ResolvedParsers),
+    output_parsers: ResolvedParsers,
 }
 
 impl HfChatBackend {
@@ -80,21 +71,19 @@ impl HfChatBackend {
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
-        let output_parsers = if model_type == "gpt_oss" {
-            validate_harmony_parser_overrides(
-                &options.tool_call_parser,
-                &options.reasoning_parser,
-            )?;
-            OutputParsers::Harmony
-        } else {
-            OutputParsers::Default(ResolvedParsers::with_response_template(
-                &model_id,
-                tokenizer.clone(),
-                &response_template,
-                &options.tool_call_parser,
-                &options.reasoning_parser,
-            )?)
-        };
+        let (tool_call_parser, reasoning_parser) = default_parsers(
+            &options.tool_call_parser,
+            &options.reasoning_parser,
+            &model_id,
+            model_type,
+        );
+        let output_parsers = ResolvedParsers::with_response_template(
+            &model_id,
+            tokenizer.clone(),
+            &response_template,
+            &tool_call_parser,
+            &reasoning_parser,
+        )?;
 
         let renderer = options.renderer.resolve(model_type);
         // Only the HF renderer renders Jinja templates.
@@ -162,6 +151,44 @@ impl HfChatBackend {
     }
 }
 
+/// The tool and reasoning parser selections, each filled with the gpt-oss
+/// parser under its Python name (`openai`, `openai_gptoss`) when it resolves to
+/// no parser on a `gpt_oss` model.
+///
+/// Python's `GptOssForCausalLMConfig.verify_and_update_config`
+/// (`vllm/model_executor/models/config.py`) defaults the reasoning parser of a
+/// `gpt_oss` model to `openai_gptoss`. The Rust unified parser is enabled as a
+/// whole, so it also parses tool calls; unlike Python, which drops them when
+/// `--tool-call-parser` is omitted, they are returned. That keeps `vllm serve`
+/// on gpt-oss working without parser flags (it passes `none` for an omitted
+/// flag), as does a model path `auto` does not match.
+fn default_parsers(
+    tool_call_parser: &ParserSelection,
+    reasoning_parser: &ParserSelection,
+    model_id: &str,
+    model_type: &str,
+) -> (ParserSelection, ParserSelection) {
+    let fill = |selection: &ParserSelection, resolved: Option<&str>, name: &str| {
+        if model_type == RendererSelection::GPT_OSS_MODEL_TYPE && resolved.is_none() {
+            ParserSelection::Explicit(name.to_owned())
+        } else {
+            selection.clone()
+        }
+    };
+    (
+        fill(
+            tool_call_parser,
+            tool_call_parser.resolve_tool_name(model_id),
+            names::OPENAI,
+        ),
+        fill(
+            reasoning_parser,
+            reasoning_parser.resolve_reasoning_name(model_id),
+            names::OPENAI_GPTOSS,
+        ),
+    )
+}
+
 /// Load and compile the checkpoint's `response_template`, if any.
 ///
 /// A missing or unusable template is kept as an error, so that only requests
@@ -200,28 +227,19 @@ impl ChatBackend for HfChatBackend {
         request: &mut ChatRequest,
         options: NewChatOutputProcessorOptions,
     ) -> Result<DynChatOutputProcessor> {
-        Ok(match &self.output_parsers {
-            OutputParsers::Harmony => Box::new(HarmonyChatOutputProcessor::new(request)?),
-            OutputParsers::Default(parsers) => Box::new(DefaultChatOutputProcessor::new(
-                request,
-                parsers,
-                options.tool_strict_level,
-            )?),
-        })
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &self.output_parsers,
+            options.tool_strict_level,
+        )?))
     }
 
     fn tool_call_parser_name(&self) -> Option<&str> {
-        match &self.output_parsers {
-            OutputParsers::Harmony => None,
-            OutputParsers::Default(parsers) => parsers.tool_call_parser_name(),
-        }
+        self.output_parsers.tool_call_parser_name()
     }
 
     fn reasoning_parser_name(&self) -> Option<&str> {
-        match &self.output_parsers {
-            OutputParsers::Harmony => None,
-            OutputParsers::Default(parsers) => parsers.reasoning_parser_name(),
-        }
+        self.output_parsers.reasoning_parser_name()
     }
 }
 
@@ -330,15 +348,19 @@ mod tests {
     }
 
     fn test_tokenizer() -> DynTokenizer {
-        // The `gpt_oss` renderer resolves its formatting tokens at construction.
-        Arc::new(
-            TestTokenizer::new()
-                .with_special_token("<|channel|>", 200005)
-                .with_special_token("<|start|>", 200006)
-                .with_special_token("<|end|>", 200007)
-                .with_special_token("<|message|>", 200008)
-                .with_special_token("<|call|>", 200012),
-        )
+        Arc::new(harmony_tokenizer())
+    }
+
+    /// A tokenizer with the Harmony formatting tokens, which the `gpt_oss`
+    /// renderer and parser resolve at construction.
+    fn harmony_tokenizer() -> TestTokenizer {
+        TestTokenizer::new()
+            .with_special_token("<|return|>", 200002)
+            .with_special_token("<|channel|>", 200005)
+            .with_special_token("<|start|>", 200006)
+            .with_special_token("<|end|>", 200007)
+            .with_special_token("<|message|>", 200008)
+            .with_special_token("<|call|>", 200012)
     }
 
     fn backend_for_selection(
@@ -884,35 +906,225 @@ mod tests {
                     ),
                 ),
                 Err(
-                    "gpt_oss uses native Harmony output parsing; generic tool parser override `json` is not supported",
+                    "unified parsing requires the tool and reasoning selections to resolve to the same parser; resolved tool=json, reasoning=openai_gptoss",
                 ),
             ]
         "#]].assert_debug_eq(&results);
     }
 
     #[test]
-    fn auto_uses_harmony_renderer_and_output_processor_for_gpt_oss_model_type() {
-        let backend = backend_for_selection(
-            RendererSelection::Auto,
-            r#"{"model_type":"gpt_oss"}"#,
-            r#"{"chat_template":"{{ messages[0].content }}"}"#,
-        );
+    fn auto_uses_harmony_renderer_and_parser_for_gpt_oss_model_type() {
+        let backend = HfChatBackend::from_resolved_model_files(
+            resolved_files(
+                r#"{"model_type":"gpt_oss"}"#,
+                r#"{"chat_template":"{{ messages[0].content }}"}"#,
+            ),
+            "openai/gpt-oss-20b".to_string(),
+            LoadModelBackendsOptions {
+                language_model_only: true,
+                ..Default::default()
+            },
+            test_tokenizer(),
+        )
+        .unwrap();
 
         let prompt =
             backend.chat_renderer().render(&request_with_user_text("hello")).unwrap().prompt;
         assert!(matches!(prompt, Prompt::TokenIds(_)));
 
+        let mut request = request_with_user_text("hello");
         backend
             .new_chat_output_processor(
-                &mut request_with_user_text("hello"),
+                &mut request,
                 NewChatOutputProcessorOptions {
                     tool_strict_level: None,
                 },
             )
             .unwrap();
-        // Harmony parses the output itself, so no selectable parser is reported.
-        assert_eq!(backend.tool_call_parser_name(), None);
-        assert_eq!(backend.reasoning_parser_name(), None);
+        // The parser matches Harmony markers by token identity.
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+        assert_eq!(backend.tool_call_parser_name(), Some("openai_gptoss"));
+        assert_eq!(backend.reasoning_parser_name(), Some("openai_gptoss"));
+    }
+
+    #[test]
+    fn gpt_oss_parser_selection() {
+        const GPT_OSS_CONFIG: &str = r#"{"model_type":"gpt_oss"}"#;
+        let explicit = |name: &str| ParserSelection::Explicit(name.to_string());
+        // The effective parser names, or why the model cannot be loaded.
+        let load = |model_id: &str,
+                    config_json: &str,
+                    tool_call_parser: ParserSelection,
+                    reasoning_parser: ParserSelection| {
+            HfChatBackend::from_resolved_model_files(
+                resolved_files(
+                    config_json,
+                    r#"{"chat_template":"{{ messages[0].content }}"}"#,
+                ),
+                model_id.to_string(),
+                LoadModelBackendsOptions {
+                    tool_call_parser,
+                    reasoning_parser,
+                    language_model_only: true,
+                    ..Default::default()
+                },
+                Arc::new(
+                    harmony_tokenizer()
+                        .with_special_token("<think>", 300000)
+                        .with_special_token("</think>", 300001),
+                ),
+            )
+            .map(|backend| {
+                (
+                    backend.tool_call_parser_name().map(str::to_string),
+                    backend.reasoning_parser_name().map(str::to_string),
+                )
+            })
+            .map_err(|error| error.to_report_string())
+        };
+        let local_path = "/models/agent-20b";
+
+        let results = [
+            // `auto` matches the model id, like any other unified parser.
+            load(
+                "openai/gpt-oss-20b",
+                GPT_OSS_CONFIG,
+                ParserSelection::Auto,
+                ParserSelection::Auto,
+            ),
+            // A side that resolves to no parser gets the gpt-oss parser: what
+            // `vllm serve` passes for omitted flags, and a path `auto` misses.
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                ParserSelection::None,
+                ParserSelection::None,
+            ),
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                ParserSelection::Auto,
+                ParserSelection::Auto,
+            ),
+            // Python's names, with the other side omitted.
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                explicit("openai"),
+                ParserSelection::None,
+            ),
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                ParserSelection::None,
+                explicit("openai_gptoss"),
+            ),
+            // Other parsers are the user's choice, as for every model.
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                explicit("hermes"),
+                explicit("qwen3"),
+            ),
+            // Beside the gpt-oss default for the omitted side, they are a
+            // mismatched pair.
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                explicit("hermes"),
+                ParserSelection::None,
+            ),
+            load(
+                local_path,
+                GPT_OSS_CONFIG,
+                ParserSelection::None,
+                explicit("qwen3"),
+            ),
+            // The default is for `gpt_oss` models only.
+            load(
+                local_path,
+                r#"{"model_type":"llama"}"#,
+                ParserSelection::None,
+                ParserSelection::None,
+            ),
+        ];
+
+        expect_test::expect![[r#"
+            [
+                Ok(
+                    (
+                        Some(
+                            "openai_gptoss",
+                        ),
+                        Some(
+                            "openai_gptoss",
+                        ),
+                    ),
+                ),
+                Ok(
+                    (
+                        Some(
+                            "openai",
+                        ),
+                        Some(
+                            "openai_gptoss",
+                        ),
+                    ),
+                ),
+                Ok(
+                    (
+                        Some(
+                            "openai",
+                        ),
+                        Some(
+                            "openai_gptoss",
+                        ),
+                    ),
+                ),
+                Ok(
+                    (
+                        Some(
+                            "openai",
+                        ),
+                        Some(
+                            "openai_gptoss",
+                        ),
+                    ),
+                ),
+                Ok(
+                    (
+                        Some(
+                            "openai",
+                        ),
+                        Some(
+                            "openai_gptoss",
+                        ),
+                    ),
+                ),
+                Ok(
+                    (
+                        Some(
+                            "hermes",
+                        ),
+                        Some(
+                            "qwen3",
+                        ),
+                    ),
+                ),
+                Err(
+                    "unified parsing requires the tool and reasoning selections to resolve to the same parser; resolved tool=hermes, reasoning=openai_gptoss",
+                ),
+                Err(
+                    "unified parsing requires the tool and reasoning selections to resolve to the same parser; resolved tool=openai, reasoning=qwen3",
+                ),
+                Ok(
+                    (
+                        None,
+                        None,
+                    ),
+                ),
+            ]
+        "#]].assert_debug_eq(&results);
     }
 
     #[test]

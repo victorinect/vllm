@@ -361,6 +361,109 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn gpt_oss_drops_calls_when_tool_parsing_is_off() {
+        let tokenizer = [
+            "<|start|>",
+            "<|message|>",
+            "<|end|>",
+            "<|call|>",
+            "<|return|>",
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(TestTokenizer::new(), |tokenizer, (index, token)| {
+            tokenizer.with_special_token(token, 1000 + index as u32)
+        });
+        // Generation stops at `<|call|>`, which the detokenizer leaves out.
+        let completion = "<|channel|>analysis<|message|>Need search.<|end|><|start|>assistant\
+                          <|channel|>commentary to=functions.search <|constrain|>json\
+                          <|message|>{\"query\":\"vllm\"}";
+        let tools = vec![ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        }];
+        let run = async |tool_choice| {
+            let mut request = ChatRequest {
+                tool_context: ResolvedToolContext::new(&[], tools.clone(), Some(tool_choice), true)
+                    .unwrap(),
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                Arc::new(tokenizer.clone()),
+                &ParserSelection::Explicit("openai".to_string()),
+                &ParserSelection::Explicit("openai_gptoss".to_string()),
+                None,
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+                decoded: vllm_tokenizer::test_utils::decode_chunks(&tokenizer, &[completion])
+                    .remove(0),
+                sampled: SampledDelta::default(),
+                finished: Some(Box::new(Finished {
+                    usage: vllm_llm::TokenUsage::default(),
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    spec_decode_metrics: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                    timestamps: Default::default(),
+                })),
+            })]);
+            let events =
+                Box::new(processor).process(decoded.boxed()).unwrap().collect::<Vec<_>>().await;
+            let Some(Ok(ChatEvent::Done { message, usage, .. })) = events.last() else {
+                panic!("expected done");
+            };
+            let calls = message
+                .tool_calls()
+                .map(|call| format!("{}({})", call.name, call.arguments))
+                .collect::<Vec<_>>();
+            (
+                message.reasoning(),
+                message.text(),
+                calls,
+                usage.reasoning_tokens,
+            )
+        };
+
+        // The call's arguments count as reasoning tokens even when dropped, as
+        // in Python.
+        expect_test::expect![[r#"
+            [
+                (
+                    Some(
+                        "Need search.",
+                    ),
+                    "",
+                    [
+                        "search({\"query\":\"vllm\"})",
+                    ],
+                    28,
+                ),
+                (
+                    Some(
+                        "Need search.",
+                    ),
+                    "",
+                    [],
+                    28,
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&[
+            run(ChatToolChoice::Auto).await,
+            run(ChatToolChoice::None).await,
+        ]);
+    }
+
     #[test]
     fn unset_tool_strict_level_falls_back_to_the_parser_default() {
         let build = |parser, level| search_grammar(parser, level, None, ChatToolChoice::Auto);
